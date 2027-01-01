@@ -8,16 +8,16 @@ from __future__ import annotations
 
 import gzip
 import json
-import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from .adapters.nsys import (
-    CANONICAL_CUDA_RUNTIME_APIS,
-    _extract_cupti_timed_events,
-    canonicalize_cuda_api_name,
-    export_nsys_rep_to_sqlite,
+    DEFAULT_NSYS_LIBRARY_FILTER,
+    NsysLibraryFilter,
+    _CanonicalTrace,
+    _common_libraries,
+    _read_canonical_trace,
 )
 
 
@@ -45,139 +45,12 @@ class PerfettoExportSummary:
         }
 
 
-def _load_timed_canonical_events(
-    path: str | Path,
-    *,
-    rank_index: int = 0,
-) -> list[tuple[float, float, str]]:
-    """Return chronologically sorted `(rel_start_us, dur_us, canonical_api)` events."""
-    p = Path(path)
-    if not p.is_file():
-        raise FileNotFoundError(f"Trace file not found: {p}")
-
-    lower = p.name.lower()
-    if lower.endswith((".jsonl", ".jsonl.gz")):
-        return _load_timed_jsonl(p)
-
-    if lower.endswith(".nsys-rep"):
-        p = export_nsys_rep_to_sqlite(p)
-
-    conn = sqlite3.connect(f"file:{p.resolve()}?mode=ro", uri=True)
-    try:
-        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        has_sids = "StringIds" in tables
-        cupti_cnt = 0
-        if "CUPTI_ACTIVITY_KIND_RUNTIME" in tables and has_sids:
-            row = conn.execute("SELECT COUNT(*) FROM CUPTI_ACTIVITY_KIND_RUNTIME").fetchone()
-            cupti_cnt = int(row[0]) if row is not None else 0
-
-        raw_timed: list[tuple[int, int, str]] = []
-        if cupti_cnt > 0:
-            _pid, timed = _extract_cupti_timed_events(
-                conn,
-                tables=tables,
-                target_pid=None,
-                rank_index=rank_index,
-                allowed_apis=CANONICAL_CUDA_RUNTIME_APIS,
-            )
-            raw_timed = [(st, dur, cname) for st, dur, _tid, cname in timed]
-        elif "NVTX_EVENTS" in tables:
-            nv_cols = {r[1] for r in conn.execute("PRAGMA table_info(NVTX_EVENTS)")}
-            et_filter = "AND eventType = 59" if "eventType" in nv_cols else ""
-            pid_rows = conn.execute(
-                f"""
-                SELECT (globalTid >> 24) & 16777215 AS pid, COUNT(*) AS cnt
-                FROM NVTX_EVENTS
-                WHERE globalTid IS NOT NULL AND start IS NOT NULL {et_filter}
-                GROUP BY pid
-                ORDER BY cnt DESC
-                """
-            ).fetchall()
-            active = sorted(int(r[0]) for r in pid_rows if int(r[1]) > 5)
-            if not active and pid_rows:
-                active = [int(pid_rows[0][0])]
-            if not active:
-                return []
-            target_pid = active[min(rank_index, len(active) - 1)]
-
-            et_alias = "AND n.eventType = 59" if "eventType" in nv_cols else ""
-            end_expr = "COALESCE(n.end, n.start + 1000)" if "end" in nv_cols else "n.start + 1000"
-            if has_sids:
-                rows = conn.execute(
-                    f"""
-                    SELECT n.start, {end_expr}, COALESCE(n.text, s.value)
-                    FROM NVTX_EVENTS n
-                    LEFT JOIN StringIds s ON n.textId = s.id
-                    WHERE ((n.globalTid >> 24) & 16777215) = ?
-                      AND n.start IS NOT NULL {et_alias}
-                    ORDER BY n.start ASC
-                    """,
-                    (target_pid,),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    f"""
-                    SELECT start, {end_expr.replace("n.", "")}, text
-                    FROM NVTX_EVENTS
-                    WHERE ((globalTid >> 24) & 16777215) = ?
-                      AND start IS NOT NULL {et_filter}
-                    ORDER BY start ASC
-                    """,
-                    (target_pid,),
-                ).fetchall()
-            for st, en, lbl in rows:
-                if not lbl:
-                    continue
-                cname = canonicalize_cuda_api_name(str(lbl))
-                if cname in CANONICAL_CUDA_RUNTIME_APIS:
-                    dur = max(int(en) - int(st), 1000)
-                    raw_timed.append((int(st), dur, cname))
-    finally:
-        conn.close()
-
-    if not raw_timed:
-        return []
-    t0 = raw_timed[0][0]
-    return [((st - t0) / 1000.0, max(dur / 1000.0, 1.0), cname) for st, dur, cname in raw_timed]
-
-
-def _load_timed_jsonl(path: Path) -> list[tuple[float, float, str]]:
-    opener = gzip.open if path.name.lower().endswith(".gz") else open
-    raw_items: list[tuple[float, float, str, str | None]] = []
-    has_cuda_runtime_stream = False
-    with opener(path, "rt", encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            obj = json.loads(line)
-            if not isinstance(obj, dict):
-                continue
-            raw_api = obj.get("api") or obj.get("name")
-            if not isinstance(raw_api, str) or not raw_api:
-                continue
-            cname = canonicalize_cuda_api_name(raw_api)
-            if cname not in CANONICAL_CUDA_RUNTIME_APIS:
-                continue
-            t_raw = obj.get("t_us", obj.get("ts", 0.0))
-            dur_raw = obj.get("dur_us", obj.get("dur", 5.0))
-            t_us = float(t_raw) if isinstance(t_raw, (int, float)) else 0.0
-            dur_us = max(float(dur_raw) if isinstance(dur_raw, (int, float)) else 5.0, 1.0)
-            stream_raw = obj.get("stream")
-            stream_name = str(stream_raw) if isinstance(stream_raw, str) else None
-            if stream_name == "cuda_runtime":
-                has_cuda_runtime_stream = True
-            raw_items.append((t_us, dur_us, cname, stream_name))
-    events = [
-        (t, d, name)
-        for t, d, name, sname in raw_items
-        if (not has_cuda_runtime_stream) or sname == "cuda_runtime"
-    ]
+def _relative_events(trace: _CanonicalTrace, libraries: set[str]) -> list[tuple[float, float, str]]:
+    events = trace.selected(libraries)
     if not events:
         return []
-    events.sort(key=lambda item: item[0])
     t0 = events[0][0]
-    return [(t - t0, d, name) for t, d, name in events]
+    return [((st - t0) / 1000.0, dur / 1000.0, name) for st, dur, _tid, name in events]
 
 
 def export_perfetto_comparison(
@@ -190,6 +63,7 @@ def export_perfetto_comparison(
     zoom_start_idx: int | None = None,
     zoom_count: int | None = None,
     min_visual_dur_us: float = 20.0,
+    nsys_library_filter: NsysLibraryFilter = DEFAULT_NSYS_LIBRARY_FILTER,
 ) -> PerfettoExportSummary:
     """Export paired A and B traces into a dual-track Perfetto `.json.gz`."""
     if (zoom_start_idx is None) != (zoom_count is None):
@@ -204,8 +78,11 @@ def export_perfetto_comparison(
         if not isinstance(zoom_count, int) or isinstance(zoom_count, bool) or zoom_count <= 0:
             raise ValueError("zoom_count must be a positive integer")
 
-    ev_a = _load_timed_canonical_events(trace_a_path)
-    ev_b = _load_timed_canonical_events(trace_b_path)
+    a = _read_canonical_trace(Path(trace_a_path), nsys_library_filter)
+    b = _read_canonical_trace(Path(trace_b_path), nsys_library_filter)
+    common = _common_libraries([a, b]) if nsys_library_filter == "on" else set()
+    ev_a = _relative_events(a, common)
+    ev_b = _relative_events(b, common)
 
     if zoom_start_idx is not None and zoom_count is not None:
         end_idx = zoom_start_idx + zoom_count

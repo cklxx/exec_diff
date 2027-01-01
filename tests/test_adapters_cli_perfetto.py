@@ -120,16 +120,31 @@ class TestAdapters:
         assert canonicalize_cuda_api_name("cudaLaunchKernelExC") == "cudaLaunchKernel"
         assert canonicalize_cuda_api_name("cudaMemcpyAsync_ptsz") == "cudaMemcpyAsync"
 
-    def test_cupti_and_nvtx_sqlite_canonical_parity(self, tmp_path: Path) -> None:
+    def test_legacy_cupti_and_nvtx_sqlite_canonical_parity(self, tmp_path: Path) -> None:
         cupti_db = tmp_path / "a.sqlite"
         nvtx_db = tmp_path / "b.sqlite"
         _create_cupti_sqlite(cupti_db, pid=500, tid=500)
         _create_nvtx_sqlite(nvtx_db, pid=600, tid=600)
 
-        a_tl = parse_nsys_sqlite_canonical_cuda(cupti_db)
-        b_tl = parse_nsys_sqlite_canonical_cuda(nvtx_db)
+        a_tl = parse_nsys_sqlite_canonical_cuda(cupti_db, nsys_library_filter="legacy")
+        b_tl = parse_nsys_sqlite_canonical_cuda(nvtx_db, nsys_library_filter="legacy")
         assert a_tl.thread_ids == {(500, 500): ("cudaMalloc", "cudaLaunchKernel", "cudaFree")}
         assert b_tl.thread_ids == {(600, 600): ("cudaMalloc", "cudaLaunchKernel", "cudaFree")}
+
+    @pytest.mark.parametrize("policy", ["off", "on"])
+    def test_cupti_only_activity_does_not_remove_calls(self, tmp_path, policy) -> None:
+        path = tmp_path / "cupti.sqlite"
+        _create_cupti_sqlite(path)
+        trace = parse_nsys_sqlite_canonical_cuda(path, nsys_library_filter=policy)
+        assert trace.threads["cuda_runtime"] == (
+            "cudaMalloc",
+            "cudaMemsetAsync",
+            "cudaLaunchKernel",
+            "cudaMalloc",
+            "cudaLaunchKernel",
+            "cudaLaunchKernel",
+            "cudaFree",
+        )
 
     def test_jsonl_trace_mixed_stream_filtering_and_perfetto(self, tmp_path: Path) -> None:
         trace_a = tmp_path / "a.jsonl.gz"
@@ -177,7 +192,7 @@ class TestAdapters:
             encoding="utf-8",
         )
 
-        tl_a = parse_cuda_trace_jsonl(trace_a)
+        tl_a = parse_cuda_trace_jsonl(trace_a, nsys_library_filter="legacy")
         assert tl_a.thread_ids == {(1, 1): ("cudaMalloc", "cudaLaunchKernel", "cudaFree")}
 
         perfetto_out = tmp_path / "compare.perfetto.json.gz"
@@ -185,6 +200,7 @@ class TestAdapters:
             trace_a,
             trace_b,
             perfetto_out,
+            nsys_library_filter="legacy",
             label_a="Config A",
             label_b="Config B",
             zoom_start_idx=1,

@@ -14,6 +14,8 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import warnings
+from bisect import bisect_right
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,10 +31,20 @@ from ..execution_data import (
     is_strict_int,
     parse_thread_id,
 )
-from .callwatch import parse_callwatch_report
+from .callwatch import ParsedCallwatchReport, parse_callwatch_report
 
 NsysParseMode = Literal["raw_threads", "canonical_cuda"]
 VALID_NSYS_PARSE_MODES: frozenset[str] = frozenset({"raw_threads", "canonical_cuda"})
+
+NsysLibraryFilter = Literal["off", "on", "legacy"]
+DEFAULT_NSYS_LIBRARY_FILTER: NsysLibraryFilter = "off"
+_LIBRARY_PREFIXES = ("cublas", "cudnn", "nccl")
+
+
+def _check_library_filter(policy: NsysLibraryFilter) -> None:
+    if policy not in ("off", "on", "legacy"):
+        raise ValueError(f"Unsupported nsys library filter {policy!r} (expected off, on, legacy)")
+
 
 _CUDA_VER_SUFFIX = re.compile(r"_v\d+$")
 
@@ -393,49 +405,25 @@ def parse_nsys_sqlite_canonical_cuda(
     target_pid: int | None = None,
     rank_index: int = 0,
     allowed_apis: frozenset[str] = CANONICAL_CUDA_RUNTIME_APIS,
+    nsys_library_filter: NsysLibraryFilter = DEFAULT_NSYS_LIBRARY_FILTER,
 ) -> NsysThreadTimelines:
-    """Extract canonical direct CUDA Runtime API timelines per `(pid, tid)`."""
+    """Extract canonical CUDA calls per thread.
+
+    With "on", use every marked library in this file. Use discover_request_from_dir
+    for comparisons: it limits filtering to libraries marked in every execution.
+    """
     path = Path(sqlite_path)
     if not path.is_file():
         raise FileNotFoundError(f"nsys sqlite file not found: {path}")
 
-    conn = sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True)
-    try:
-        tables = {
-            row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        }
-        has_string_ids = "StringIds" in tables
-        has_cupti_rt = "CUPTI_ACTIVITY_KIND_RUNTIME" in tables and has_string_ids
-        cupti_rt_count = 0
-        if has_cupti_rt:
-            row_cnt = conn.execute("SELECT COUNT(*) FROM CUPTI_ACTIVITY_KIND_RUNTIME").fetchone()
-            cupti_rt_count = int(row_cnt[0]) if row_cnt is not None else 0
-
-        if cupti_rt_count == 0 and "NVTX_EVENTS" in tables:
-            return _parse_nvtx_canonical(
-                conn,
-                has_string_ids=has_string_ids,
-                target_pid=target_pid,
-                rank_index=rank_index,
-                allowed_apis=allowed_apis,
-            )
-
-        if not has_cupti_rt:
-            return NsysThreadTimelines(
-                source="nsys_canonical_empty",
-                threads={},
-                thread_ids={},
-            )
-
-        return _parse_cupti_canonical(
-            conn,
-            tables=tables,
-            target_pid=target_pid,
-            rank_index=rank_index,
-            allowed_apis=allowed_apis,
-        )
-    finally:
-        conn.close()
+    trace = _read_timed_sqlite(
+        path,
+        target_pid=target_pid,
+        rank_index=rank_index,
+        allowed_apis=allowed_apis,
+        nsys_library_filter=nsys_library_filter,
+    )
+    return trace.timelines()
 
 
 def _select_worker_pid(
@@ -462,147 +450,224 @@ def _select_worker_pid(
     return active[min(max(rank_index, 0), len(active) - 1)]
 
 
-def _build_canonical_thread_map(
-    selected_pid: int,
-    events_with_tid: list[tuple[int, int, str]],
-    *,
-    source: str,
-) -> NsysThreadTimelines:
-    if not events_with_tid:
-        return NsysThreadTimelines(source=source, threads={}, thread_ids={})
+# Start and duration in nanoseconds. Use integer timestamps for SQLite containment.
+_TimedEvent = tuple[float, float, ThreadId, str]
 
-    events_with_tid.sort(key=lambda item: item[0])
-    per_tid: dict[int, list[str]] = {}
-    all_seq: list[str] = []
-    for _start_ns, tid, cname in events_with_tid:
-        per_tid.setdefault(tid, []).append(cname)
-        all_seq.append(cname)
 
-    named: dict[str, tuple[str, ...]] = {"cuda_runtime": tuple(all_seq)}
-    tid_map: dict[ThreadId, tuple[str, ...]] = {}
-    non_main_tids = [tid for tid in per_tid if tid != selected_pid]
-    autograd_tid: int | None = None
-    if non_main_tids:
-        autograd_tid = max(non_main_tids, key=lambda t: (len(per_tid[t]), -t))
+@dataclass
+class _CanonicalTrace:
+    source: str
+    events: list[_TimedEvent]
+    # A key records that a library was instrumented, even if it had no child
+    # CUDA calls. Decide *which* libraries to exclude only after reading all runs.
+    internal: dict[str, list[int]]
 
-    for tid in sorted(per_tid):
-        seq = tuple(per_tid[tid])
-        tid_map[(selected_pid, tid)] = seq
-        if tid == selected_pid:
-            named["main"] = seq
-        elif tid == autograd_tid:
-            named["autograd"] = seq
+    def selected(self, libraries: set[str]) -> list[_TimedEvent]:
+        if not libraries:
+            return self.events
+        skip = {i for lib in libraries for i in self.internal[lib]}
+        return [event for i, event in enumerate(self.events) if i not in skip]
+
+    def timelines(self, libraries: set[str] | None = None) -> NsysThreadTimelines:
+        events = self.selected(set(self.internal) if libraries is None else libraries)
+        # Keep real threads whose last CUDA call was filtered. A zero-length
+        # sequence must not turn into a missing thread during matching.
+        per_tid: dict[ThreadId, list[str]] = {}
+        if self.internal:
+            for _, _, key, _ in self.events:
+                per_tid.setdefault(key, [])
+        for _ts, _dur, key, api in events:
+            per_tid.setdefault(key, []).append(api)
+        tids = {key: tuple(v) for key, v in sorted(per_tid.items())}
+        named: dict[str, tuple[str, ...]] = {}
+        if tids or self.source == "cuda_trace_jsonl":
+            named["cuda_runtime"] = tuple(event[3] for event in events)
+        ordered = sorted(tids, key=lambda key: (-len(tids[key]), key))
+        if self.source == "cuda_trace_jsonl":
+            main = ordered[0] if ordered else None
         else:
-            named[f"tid:{tid}"] = seq
+            main = next((key for key in ordered if key[0] == key[1]), None)
+        worker = next((key for key in ordered if key != main), None)
+        for key, seq in tids.items():
+            if key == main:
+                named["main"] = seq
+            elif key == worker:
+                named["autograd"] = seq
+            else:
+                named[f"tid:{key[1]}"] = seq
+        return NsysThreadTimelines(source=self.source, threads=named, thread_ids=tids)
 
-    return NsysThreadTimelines(source=source, threads=named, thread_ids=tid_map)
+
+def _common_libraries(traces: Sequence[_CanonicalTrace]) -> set[str]:
+    """Use metadata coverage, never scores or A/B membership, to select ranges."""
+    if not traces:
+        return set()
+    common = set(traces[0].internal)
+    seen: set[str] = set()
+    for trace in traces:
+        common.intersection_update(trace.internal)
+        seen.update(trace.internal)
+    if not seen:
+        warnings.warn(
+            "No explicit library markers found. Keeping all canonical calls.", stacklevel=2
+        )
+    elif missing := seen - common:
+        warnings.warn(
+            "Keeping calls for libraries not marked in every trace: " + ", ".join(sorted(missing)),
+            stacklevel=2,
+        )
+    return common
 
 
-def _parse_nvtx_canonical(
-    conn: sqlite3.Connection,
+def _read_timed_sqlite(
+    path: Path,
     *,
-    has_string_ids: bool,
     target_pid: int | None,
     rank_index: int,
     allowed_apis: frozenset[str],
-) -> NsysThreadTimelines:
-    nv_cols = {row[1] for row in conn.execute("PRAGMA table_info(NVTX_EVENTS)")}
-    has_event_type = "eventType" in nv_cols
-    et_filter = "AND eventType = 59" if has_event_type else ""
+    nsys_library_filter: NsysLibraryFilter,
+) -> _CanonicalTrace:
+    """One ingestion path for canonical timelines and Perfetto."""
+    _check_library_filter(nsys_library_filter)
+    conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        tables = {
+            row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        cupti = (
+            "CUPTI_ACTIVITY_KIND_RUNTIME" in tables
+            and "StringIds" in tables
+            and conn.execute("SELECT 1 FROM CUPTI_ACTIVITY_KIND_RUNTIME LIMIT 1").fetchone()
+            is not None
+        )
+        if not cupti and "NVTX_EVENTS" not in tables:
+            return _CanonicalTrace("nsys_canonical_empty", [], {})
+        source = "nsys_cupti_canonical" if cupti else "nsys_nvtx_canonical"
+        table = "CUPTI_ACTIVITY_KIND_RUNTIME" if cupti else "NVTX_EVENTS"
+        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        typed_nvtx = not cupti and "eventType" in cols
+        event_filter = "AND eventType = 59" if typed_nvtx else ""
+        pid_rows = [
+            (int(r[0]), int(r[1]))
+            for r in conn.execute(
+                f"""
+                SELECT (globalTid >> 24) & 16777215 AS pid, COUNT(*) AS cnt
+                FROM {table}
+                WHERE globalTid IS NOT NULL AND start IS NOT NULL {event_filter}
+                GROUP BY pid ORDER BY cnt DESC
+                """
+            )
+        ]
+        pid = _select_worker_pid(
+            pid_rows,
+            min_activity=100 if cupti else 5,
+            target_pid=target_pid,
+            rank_index=rank_index,
+            source_desc=f"nsys {table}",
+        )
+        if pid is None:
+            return _CanonicalTrace(source, [], {})
+        if cupti and nsys_library_filter == "legacy":
+            legacy = _legacy_cupti_events(conn, tables, pid, allowed_apis)
+            return _CanonicalTrace(source, [(t, d, (pid, tid), n) for t, d, tid, n in legacy], {})
 
-    pid_rows = [
-        (int(r[0]), int(r[1]))
-        for r in conn.execute(
+        ranges = _library_ranges(conn, tables, pid) if nsys_library_filter == "on" else {}
+        internal: dict[str, list[int]] = {lib: [] for lib in ranges}
+        if cupti:
+            label, join = "s.value", "JOIN StringIds s ON n.nameId = s.id"
+        else:
+            label, join = _nvtx_label_sql(cols, tables)
+        end = "n.end" if "end" in cols else "NULL"
+        events: list[_TimedEvent] = []
+        for start, stop, gtid, raw in conn.execute(
             f"""
-            SELECT (globalTid >> 24) & 16777215 AS pid, COUNT(*) AS cnt
-            FROM NVTX_EVENTS
-            WHERE globalTid IS NOT NULL AND start IS NOT NULL {et_filter}
-            GROUP BY pid
-            ORDER BY cnt DESC
-            """
-        ).fetchall()
-    ]
-    selected_pid = _select_worker_pid(
-        pid_rows,
-        min_activity=5,
-        target_pid=target_pid,
-        rank_index=rank_index,
-        source_desc="nsys NVTX_EVENTS",
+            SELECT n.start, {end}, n.globalTid, {label}
+            FROM {table} n {join}
+            WHERE ((n.globalTid >> 24) & 16777215) = ? AND n.start IS NOT NULL {event_filter}
+            ORDER BY n.start
+            """,
+            (pid,),
+        ):
+            if not raw:
+                continue
+            api = canonicalize_cuda_api_name(str(raw))
+            if api not in allowed_apis:
+                continue
+            if ranges and stop is not None and stop >= start:
+                for lib, threads in ranges.items():
+                    if gtid not in threads:
+                        continue
+                    starts, ends = threads[gtid]
+                    i = bisect_right(starts, start) - 1
+                    if i >= 0 and start < ends[i] and stop <= ends[i]:
+                        internal[lib].append(len(events))
+            duration = max(stop - start, 1000) if stop is not None else 1000
+            events.append((start, duration, (pid, gtid & 0xFFFFFF), api))
+        return _CanonicalTrace(source, events, internal)
+    finally:
+        conn.close()
+
+
+def _nvtx_label_sql(cols: set[str], tables: set[str]) -> tuple[str, str]:
+    if "textId" in cols and "StringIds" in tables:
+        label = "COALESCE(NULLIF(n.text, ''), s.value)" if "text" in cols else "s.value"
+        return label, "LEFT JOIN StringIds s ON n.textId = s.id"
+    return "n.text", ""
+
+
+_ThreadRanges = dict[int, tuple[list[int], list[int]]]
+
+
+def _library_ranges(
+    conn: sqlite3.Connection, tables: set[str], pid: int
+) -> dict[str, _ThreadRanges]:
+    """Index explicit library calls by global thread, never by wall time alone.
+
+    The prefix maximum end answers whether *one* range covers the entire API.
+    Joining partially overlapping ranges would incorrectly remove calls that
+    span their boundary. Nested ranges need no fixed look-ahead limit.
+    """
+    if "NVTX_EVENTS" not in tables:
+        return {}
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(NVTX_EVENTS)")}
+    has_labels = "text" in cols or ("textId" in cols and "StringIds" in tables)
+    if "end" not in cols or not has_labels:
+        return {}
+    label, join = _nvtx_label_sql(cols, tables)
+    event_filter = "AND n.eventType IN (59, 60)" if "eventType" in cols else ""
+    same_thread = (
+        "AND (n.endGlobalTid IS NULL OR n.endGlobalTid = n.globalTid)"
+        if "endGlobalTid" in cols
+        else ""
     )
-    if selected_pid is None:
-        return NsysThreadTimelines(source="nsys_nvtx_canonical", threads={}, thread_ids={})
-
-    et_filter_alias = "AND n.eventType = 59" if has_event_type else ""
-    if has_string_ids:
-        rows = conn.execute(
-            f"""
-            SELECT n.start, n.globalTid & 16777215 AS tid, COALESCE(n.text, s.value) AS label
-            FROM NVTX_EVENTS n
-            LEFT JOIN StringIds s ON n.textId = s.id
-            WHERE ((n.globalTid >> 24) & 16777215) = ?
-              AND n.start IS NOT NULL {et_filter_alias}
-            ORDER BY n.start ASC
-            """,
-            (selected_pid,),
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            f"""
-            SELECT start, globalTid & 16777215 AS tid, text AS label
-            FROM NVTX_EVENTS
-            WHERE ((globalTid >> 24) & 16777215) = ?
-              AND start IS NOT NULL {et_filter}
-            ORDER BY start ASC
-            """,
-            (selected_pid,),
-        ).fetchall()
-
-    events_with_tid: list[tuple[int, int, str]] = []
-    for start_ns, tid, raw_lbl in rows:
-        if not raw_lbl:
+    ranges: dict[str, _ThreadRanges] = {}
+    for gtid, start, end, text in conn.execute(
+        f"""
+        SELECT n.globalTid, n.start, n.end, {label}
+        FROM NVTX_EVENTS n {join}
+        WHERE ((n.globalTid >> 24) & 16777215) = ? AND n.end > n.start
+          {event_filter} {same_thread}
+        ORDER BY n.start
+        """,
+        (pid,),
+    ):
+        if not text:
             continue
-        cname = canonicalize_cuda_api_name(str(raw_lbl))
-        if cname in allowed_apis:
-            events_with_tid.append((int(start_ns), int(tid), cname))
+        name = str(text).strip().lower()
+        if not name.startswith(_LIBRARY_PREFIXES):
+            continue
+        lib = next(prefix for prefix in _LIBRARY_PREFIXES if name.startswith(prefix))
+        starts, ends = ranges.setdefault(lib, {}).setdefault(gtid, ([], []))
+        if not ends or end > ends[-1]:
+            starts.append(start)
+            ends.append(end)
+    return ranges
 
-    return _build_canonical_thread_map(
-        selected_pid,
-        events_with_tid,
-        source="nsys_nvtx_canonical",
-    )
 
-
-def _extract_cupti_timed_events(
-    conn: sqlite3.Connection,
-    *,
-    tables: set[str],
-    target_pid: int | None,
-    rank_index: int,
-    allowed_apis: frozenset[str],
-) -> tuple[int | None, list[tuple[int, int, int, str]]]:
-    """Return `(selected_pid, [(start_ns, dur_ns, tid, canonical_api), ...])` for CUPTI traces."""
-    pid_rows = [
-        (int(r[0]), int(r[1]))
-        for r in conn.execute(
-            """
-            SELECT (globalTid >> 24) & 16777215 AS pid, COUNT(*) AS cnt
-            FROM CUPTI_ACTIVITY_KIND_RUNTIME
-            WHERE globalTid IS NOT NULL AND start IS NOT NULL
-            GROUP BY pid
-            ORDER BY cnt DESC
-            """
-        ).fetchall()
-    ]
-    selected_pid = _select_worker_pid(
-        pid_rows,
-        min_activity=100,
-        target_pid=target_pid,
-        rank_index=rank_index,
-        source_desc="nsys CUPTI_ACTIVITY_KIND_RUNTIME",
-    )
-    if selected_pid is None:
-        return None, []
-
+def _legacy_cupti_events(
+    conn: sqlite3.Connection, tables: set[str], selected_pid: int, allowed_apis: frozenset[str]
+) -> list[tuple[int, int, int, str]]:
+    """Reproduce pre-switch CUPTI scores, including the cuDNN-only heuristics."""
     r_cols = {row[1] for row in conn.execute("PRAGMA table_info(CUPTI_ACTIVITY_KIND_RUNTIME)")}
     has_end = "end" in r_cols
     has_corr = "correlationId" in r_cols
@@ -765,32 +830,7 @@ def _extract_cupti_timed_events(
         if cname in allowed_apis:
             timed_events.append((start_ns, max(end_ns - start_ns, 1000), tid, cname))
 
-    return selected_pid, timed_events
-
-
-def _parse_cupti_canonical(
-    conn: sqlite3.Connection,
-    *,
-    tables: set[str],
-    target_pid: int | None,
-    rank_index: int,
-    allowed_apis: frozenset[str],
-) -> NsysThreadTimelines:
-    selected_pid, timed_events = _extract_cupti_timed_events(
-        conn,
-        tables=tables,
-        target_pid=target_pid,
-        rank_index=rank_index,
-        allowed_apis=allowed_apis,
-    )
-    if selected_pid is None:
-        return NsysThreadTimelines(source="nsys_cupti_canonical", threads={}, thread_ids={})
-    events_with_tid = [(st, tid, cname) for st, _dur, tid, cname in timed_events]
-    return _build_canonical_thread_map(
-        selected_pid,
-        events_with_tid,
-        source="nsys_cupti_canonical",
-    )
+    return timed_events
 
 
 def parse_cuda_trace_jsonl(
@@ -798,14 +838,32 @@ def parse_cuda_trace_jsonl(
     *,
     mode: NsysParseMode = "canonical_cuda",
     allowed_apis: frozenset[str] = CANONICAL_CUDA_RUNTIME_APIS,
+    nsys_library_filter: NsysLibraryFilter = DEFAULT_NSYS_LIBRARY_FILTER,
 ) -> NsysThreadTimelines:
     """Parse a structured CUDA Runtime JSONL trace (`.jsonl` or `.jsonl.gz`) per `(pid, tid)`."""
+    _check_library_filter(nsys_library_filter)
     path = Path(file_path)
     if not path.is_file():
         raise FileNotFoundError(f"Trace file not found: {path}")
 
+    if mode != "canonical_cuda" and nsys_library_filter == "on":
+        raise ValueError("Library filtering requires canonical_cuda mode")
+    trace = _read_jsonl(path, mode, allowed_apis, nsys_library_filter)
+    if mode == "canonical_cuda":
+        return trace.timelines()
+    raw_per_tid: dict[ThreadId, list[str]] = {}
+    for _ts, _dur, tid_key, api in trace.events:
+        raw_per_tid.setdefault(tid_key, []).append(f"cuda:{api}")
+    tid_map = {k: tuple(v) for k, v in sorted(raw_per_tid.items())}
+    named = {f"{p}:{t}": seq for (p, t), seq in tid_map.items()}
+    return NsysThreadTimelines(source="cuda_trace_jsonl", threads=named, thread_ids=tid_map)
+
+
+def _read_jsonl(
+    path: Path, mode: NsysParseMode, allowed_apis: frozenset[str], policy: NsysLibraryFilter
+) -> _CanonicalTrace:
     opener = gzip.open if path.name.lower().endswith(".gz") else open
-    indexed_events: list[tuple[float, int, ThreadId, str, str | None]] = []
+    indexed_events: list[tuple[float, float, ThreadId, str, str | None]] = []
     has_cuda_runtime_stream = False
     with opener(path, "rt", encoding="utf-8") as fh:
         for seq_idx, raw_line in enumerate(fh):
@@ -828,38 +886,53 @@ def parse_cuda_trace_jsonl(
             stream_name = str(stream_raw) if isinstance(stream_raw, str) else None
             if stream_name == "cuda_runtime":
                 has_cuda_runtime_stream = True
-            indexed_events.append((ts, seq_idx, (pid, tid), raw_api, stream_name))
+            duration = obj.get("dur_us", obj.get("dur", 5))
+            dur = max(float(duration), 1.0) if isinstance(duration, (int, float)) else 5.0
+            indexed_events.append((ts * 1000, dur * 1000, (pid, tid), raw_api, stream_name))
 
-    indexed_events.sort(key=lambda item: (item[0], item[1]))
+    indexed_events.sort(key=lambda item: item[0])
+    events: list[_TimedEvent] = []
+    internal: dict[str, list[int]] = {}
+    streams = {f"{lib}_internal": lib for lib in _LIBRARY_PREFIXES}
+    for ts, dur, key, raw_api, stream in indexed_events:
+        if mode != "canonical_cuda":
+            events.append((ts, dur, key, raw_api))
+            continue
+        lib = streams.get(stream or "") if policy != "legacy" else None
+        if lib is None and has_cuda_runtime_stream and stream != "cuda_runtime":
+            continue
+        if lib and policy == "on":
+            internal.setdefault(lib, [])
+        api = canonicalize_cuda_api_name(raw_api)
+        if api in allowed_apis:
+            if lib and policy == "on":
+                internal[lib].append(len(events))
+            events.append((ts, dur, key, api))
+    return _CanonicalTrace("cuda_trace_jsonl", events, internal)
 
-    if mode == "canonical_cuda":
-        all_seq: list[str] = []
-        per_tid: dict[ThreadId, list[str]] = {}
-        for _ts, _idx, tid_key, raw_api, stream_name in indexed_events:
-            if has_cuda_runtime_stream and stream_name != "cuda_runtime":
-                continue
-            cname = canonicalize_cuda_api_name(raw_api)
-            if cname not in allowed_apis:
-                continue
-            all_seq.append(cname)
-            per_tid.setdefault(tid_key, []).append(cname)
-        threads: dict[str, tuple[str, ...]] = {"cuda_runtime": tuple(all_seq)}
-        tid_map = {k: tuple(v) for k, v in sorted(per_tid.items())}
-        sorted_tids = sorted(per_tid.keys(), key=lambda k: (-len(per_tid[k]), k))
-        if sorted_tids:
-            threads["main"] = tuple(per_tid[sorted_tids[0]])
-        if len(sorted_tids) > 1:
-            threads["autograd"] = tuple(per_tid[sorted_tids[1]])
-        for extra_tid in sorted_tids[2:]:
-            threads[f"tid:{extra_tid[1]}"] = tuple(per_tid[extra_tid])
-        return NsysThreadTimelines(source="cuda_trace_jsonl", threads=threads, thread_ids=tid_map)
 
-    raw_per_tid: dict[ThreadId, list[str]] = {}
-    for _ts, _idx, tid_key, raw_api, _stream_name in indexed_events:
-        raw_per_tid.setdefault(tid_key, []).append(f"cuda:{raw_api}")
-    tid_map = {k: tuple(v) for k, v in sorted(raw_per_tid.items())}
-    named = {f"{p}:{t}": seq for (p, t), seq in tid_map.items()}
-    return NsysThreadTimelines(source="cuda_trace_jsonl", threads=named, thread_ids=tid_map)
+def _read_canonical_trace(
+    path: Path,
+    policy: NsysLibraryFilter,
+    target_pid: int | None = None,
+    rank_index: int = 0,
+) -> _CanonicalTrace:
+    _check_library_filter(policy)
+    if not path.is_file():
+        raise FileNotFoundError(f"Trace file not found: {path}")
+    if path.name.lower().endswith((".jsonl", ".jsonl.gz")):
+        return _read_jsonl(path, "canonical_cuda", CANONICAL_CUDA_RUNTIME_APIS, policy)
+    if path.suffix.lower() == ".nsys-rep":
+        path = export_nsys_rep_to_sqlite(path)
+    if path.suffix.lower() not in (".sqlite", ".db"):
+        raise ValueError("Library filtering needs a canonical CUDA trace with timing or streams")
+    return _read_timed_sqlite(
+        path,
+        target_pid=target_pid,
+        rank_index=rank_index,
+        allowed_apis=CANONICAL_CUDA_RUNTIME_APIS,
+        nsys_library_filter=policy,
+    )
 
 
 def load_nsys_timelines(
@@ -869,8 +942,10 @@ def load_nsys_timelines(
     target_pid: int | None = None,
     rank_index: int = 0,
     all_processes: bool = False,
+    nsys_library_filter: NsysLibraryFilter = DEFAULT_NSYS_LIBRARY_FILTER,
 ) -> NsysThreadTimelines:
     """Load NSYS event timelines from `.json`, `.jsonl(.gz)`, `.sqlite`, or `.nsys-rep`."""
+    _check_library_filter(nsys_library_filter)
     if mode not in VALID_NSYS_PARSE_MODES:
         raise ValueError(
             f"Unsupported nsys parse mode {mode!r}; expected one of "
@@ -880,8 +955,10 @@ def load_nsys_timelines(
     if not path.is_file():
         raise FileNotFoundError(f"nsys data file not found: {path}")
     lower_name = path.name.lower()
+    if nsys_library_filter == "on" and (mode != "canonical_cuda" or path.suffix.lower() == ".json"):
+        raise ValueError("Library filtering needs a canonical CUDA trace with timing or streams")
     if lower_name.endswith((".jsonl", ".jsonl.gz")):
-        return parse_cuda_trace_jsonl(path, mode=mode)
+        return parse_cuda_trace_jsonl(path, mode=mode, nsys_library_filter=nsys_library_filter)
     suffix = path.suffix.lower()
     if suffix == ".json":
         return parse_nsys_timeline_json(path)
@@ -894,6 +971,7 @@ def load_nsys_timelines(
                 path,
                 target_pid=target_pid,
                 rank_index=rank_index,
+                nsys_library_filter=nsys_library_filter,
             )
         return parse_nsys_sqlite_threads(
             path,
@@ -913,6 +991,7 @@ def load_nsys_data(
     target_pid: int | None = None,
     rank_index: int = 0,
     all_processes: bool = False,
+    nsys_library_filter: NsysLibraryFilter = DEFAULT_NSYS_LIBRARY_FILTER,
 ) -> NsysData:
     """Load an nsys file directly into prepared `NsysData` (`row2timeline_data`)."""
     timelines = load_nsys_timelines(
@@ -921,6 +1000,7 @@ def load_nsys_data(
         target_pid=target_pid,
         rank_index=rank_index,
         all_processes=all_processes,
+        nsys_library_filter=nsys_library_filter,
     )
     return timelines.to_nsys_data()
 
@@ -933,49 +1013,83 @@ def prepare_exec_result_from_files(
     target_pid: int | None = None,
     rank_index: int = 0,
     align_single_thread_callwatch: bool = True,
+    nsys_library_filter: NsysLibraryFilter = DEFAULT_NSYS_LIBRARY_FILTER,
 ) -> ExecResult:
     """Prepare a single-execution `ExecResult` on a shared `(pid, tid)` domain from raw files."""
-    parsed_cw = parse_callwatch_report(callwatch_path)
+    return _prepare_executions(
+        [(callwatch_path, nsys_path)],
+        nsys_mode,
+        nsys_library_filter,
+        target_pid=target_pid,
+        rank_index=rank_index,
+        align_single_thread_callwatch=align_single_thread_callwatch,
+    )[0]
 
-    resolved_target_pid = target_pid
-    if resolved_target_pid is None and parsed_cw.has_explicit_thread_ids:
-        cw_pids = {pid for pid, _tid in parsed_cw.per_thread if pid > 0}
-        if len(cw_pids) == 1:
-            candidate_pid = next(iter(cw_pids))
-            probe: NsysData | None
-            try:
-                probe = load_nsys_data(
-                    nsys_path,
-                    mode=nsys_mode,
-                    target_pid=candidate_pid,
-                    rank_index=rank_index,
-                )
-            except ValueError:
-                probe = None
-            if probe is not None and probe.thread_timelines():
-                nsys_data = probe
-            else:
-                nsys_data = load_nsys_data(
-                    nsys_path,
-                    mode=nsys_mode,
-                    target_pid=None,
-                    rank_index=rank_index,
-                )
-        else:
-            nsys_data = load_nsys_data(
-                nsys_path,
-                mode=nsys_mode,
-                target_pid=None,
-                rank_index=rank_index,
-            )
-    else:
-        nsys_data = load_nsys_data(
+
+def _prepare_executions(
+    pairs: Sequence[tuple[str | Path, str | Path]],
+    mode: NsysParseMode,
+    policy: NsysLibraryFilter,
+    *,
+    target_pid: int | None = None,
+    rank_index: int = 0,
+    align_single_thread_callwatch: bool = True,
+) -> tuple[ExecResult, ...]:
+    """Resolve process selection first, then apply one filter across the whole cohort."""
+    inputs = []
+    for cw_path, nsys_path in pairs:
+        cw = parse_callwatch_report(cw_path)
+        trace = _read_for_callwatch(cw, nsys_path, mode, policy, target_pid, rank_index)
+        inputs.append((cw, trace))
+    common = _common_libraries([t for _, t in inputs if isinstance(t, _CanonicalTrace)])
+    return tuple(
+        _align_threads(
+            cw,
+            t.timelines(common).to_nsys_data() if isinstance(t, _CanonicalTrace) else t,
+            align_single_thread_callwatch,
+        )
+        for cw, t in inputs
+    )
+
+
+def _read_for_callwatch(
+    parsed_cw: ParsedCallwatchReport,
+    nsys_path: str | Path,
+    nsys_mode: NsysParseMode,
+    nsys_library_filter: NsysLibraryFilter,
+    target_pid: int | None,
+    rank_index: int,
+) -> NsysData | _CanonicalTrace:
+    def read(pid: int | None) -> NsysData | _CanonicalTrace:
+        # Defer only the coverage-dependent policy. Keep the other paths
+        # compact by releasing their timed events as each file is processed.
+        if nsys_library_filter == "on" and nsys_mode == "canonical_cuda":
+            return _read_canonical_trace(Path(nsys_path), nsys_library_filter, pid, rank_index)
+        return load_nsys_data(
             nsys_path,
             mode=nsys_mode,
-            target_pid=resolved_target_pid,
+            target_pid=pid,
             rank_index=rank_index,
+            nsys_library_filter=nsys_library_filter,
         )
 
+    cw_pids = {pid for pid, _tid in parsed_cw.per_thread if pid > 0}
+    if target_pid is None and parsed_cw.has_explicit_thread_ids and len(cw_pids) == 1:
+        try:
+            probe = read(next(iter(cw_pids)))
+        except ValueError:
+            probe = None
+        if isinstance(probe, _CanonicalTrace):
+            if probe.events:
+                return probe
+        elif probe is not None and probe.thread_timelines():
+            return probe
+    return read(target_pid)
+
+
+def _align_threads(
+    parsed_cw: ParsedCallwatchReport, nsys_data: NsysData, align_single_thread_callwatch: bool
+) -> ExecResult:
     nsys_threads = nsys_data.thread_timelines()
     if (
         align_single_thread_callwatch

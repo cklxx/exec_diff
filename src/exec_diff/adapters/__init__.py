@@ -9,7 +9,9 @@ from .callwatch import (
 )
 from .nsys import (
     CANONICAL_CUDA_RUNTIME_APIS,
+    DEFAULT_NSYS_LIBRARY_FILTER,
     VALID_NSYS_PARSE_MODES,
+    NsysLibraryFilter,
     NsysParseMode,
     NsysThreadTimelines,
     canonicalize_cuda_api_name,
@@ -25,7 +27,9 @@ from .nsys import (
 
 __all__ = [
     "CANONICAL_CUDA_RUNTIME_APIS",
+    "DEFAULT_NSYS_LIBRARY_FILTER",
     "DEFAULT_STACK_SEPARATOR",
+    "NsysLibraryFilter",
     "NsysParseMode",
     "NsysThreadTimelines",
     "ParsedCallwatchReport",

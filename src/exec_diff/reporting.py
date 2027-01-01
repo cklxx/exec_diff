@@ -7,7 +7,12 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .adapters.nsys import NsysParseMode, prepare_exec_result_from_files
+from .adapters.nsys import (
+    DEFAULT_NSYS_LIBRARY_FILTER,
+    NsysLibraryFilter,
+    NsysParseMode,
+    _prepare_executions,
+)
 from .evaluation_report import EvaluationOutcome, EvaluationReport
 from .execution_data import EvaluatorSpec, ExecResult, MultiExecution
 
@@ -69,6 +74,7 @@ def discover_request_from_dir(
     metric_ids: tuple[str, ...] = DEFAULT_METRIC_IDS,
     weights: tuple[float, ...] | None = None,
     nsys_mode: NsysParseMode | None = None,
+    nsys_library_filter: NsysLibraryFilter = DEFAULT_NSYS_LIBRARY_FILTER,
 ) -> tuple[MultiExecution[ExecResult], EvaluatorSpec, NsysParseMode]:
     """Load raw `a_i` / `b_i` traces in a directory into prepared `MultiExecution` groups."""
     root = Path(data_dir).resolve()
@@ -112,14 +118,9 @@ def discover_request_from_dir(
         )
         resolved_mode = "raw_threads" if all_json else "canonical_cuda"
 
-    a_execs = tuple(
-        prepare_exec_result_from_files(a_cw[i], a_nsys[i], nsys_mode=resolved_mode)
-        for i in a_indices
-    )
-    b_execs = tuple(
-        prepare_exec_result_from_files(b_cw[i], b_nsys[i], nsys_mode=resolved_mode)
-        for i in b_indices
-    )
+    pairs = [(a_cw[i], a_nsys[i]) for i in a_indices] + [(b_cw[i], b_nsys[i]) for i in b_indices]
+    execs = _prepare_executions(pairs, resolved_mode, nsys_library_filter)
+    a_execs, b_execs = execs[:n], execs[n:]
 
     resolved_weights = (
         weights if weights is not None else tuple(1.0 / len(metric_ids) for _ in metric_ids)

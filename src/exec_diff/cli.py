@@ -9,7 +9,12 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
-from .adapters import VALID_NSYS_PARSE_MODES, NsysParseMode
+from .adapters import (
+    DEFAULT_NSYS_LIBRARY_FILTER,
+    VALID_NSYS_PARSE_MODES,
+    NsysLibraryFilter,
+    NsysParseMode,
+)
 from .evaluation_report import EvaluationOutcome
 from .evaluator import evaluate_exec_diff
 from .execution_data import (
@@ -111,6 +116,7 @@ def run_from_dir(
     metric_ids: tuple[str, ...] = DEFAULT_METRIC_IDS,
     weights: tuple[float, ...] | None = None,
     nsys_mode: NsysParseMode | None = None,
+    nsys_library_filter: NsysLibraryFilter = DEFAULT_NSYS_LIBRARY_FILTER,
     thread_matcher: BuiltinThreadMatcherName | None = None,
     execution_matcher: BuiltinExecutionMatcherName | None = None,
     save_request_path: str | Path | None = None,
@@ -123,6 +129,7 @@ def run_from_dir(
             metric_ids=metric_ids,
             weights=weights,
             nsys_mode=nsys_mode,
+            nsys_library_filter=nsys_library_filter,
         )
         if save_request_path is not None:
             write_request_json(
@@ -209,6 +216,19 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _add_library_filter(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--nsys-library-filter",
+        choices=("off", "on", "legacy"),
+        default=DEFAULT_NSYS_LIBRARY_FILTER,
+        help=(
+            "One policy for both canonical CUDA traces: off keeps library calls (default), "
+            "on excludes internals only for libraries marked in every input (same-thread "
+            "NVTX ranges or internal JSONL streams). Legacy replays the old CUPTI heuristics."
+        ),
+    )
+
+
 def _build_from_dir_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="exec-diff from-dir",
@@ -231,6 +251,7 @@ def _build_from_dir_parser() -> argparse.ArgumentParser:
     )
     _add_matcher_args(parser)
     _add_output_format_args(parser)
+    _add_library_filter(parser)
     return parser
 
 
@@ -275,6 +296,7 @@ def _build_perfetto_parser() -> argparse.ArgumentParser:
         default=None,
         help="Number of canonical CUDA calls to include in the zoom window.",
     )
+    _add_library_filter(parser)
     return parser
 
 
@@ -305,6 +327,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         outcome = run_from_dir(
             args.data_dir,
             nsys_mode=cast(NsysParseMode | None, args.nsys_mode),
+            nsys_library_filter=args.nsys_library_filter,
             thread_matcher=cast(BuiltinThreadMatcherName | None, args.thread_matcher),
             execution_matcher=cast(BuiltinExecutionMatcherName | None, args.execution_matcher),
             save_request_path=args.save_request,
@@ -328,6 +351,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 label_b=args.label_b,
                 zoom_start_idx=args.zoom_start,
                 zoom_count=args.zoom_count,
+                nsys_library_filter=args.nsys_library_filter,
             )
         except Exception as exc:
             print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}, indent=2))

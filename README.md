@@ -67,6 +67,29 @@ b_1_callwatch.json   b_1_nsys.json
 exec-diff perfetto a_0.nsys-rep b_0.nsys-rep -o compare.perfetto.json.gz
 ```
 
+### 选择是否保留库内 CUDA 调用
+
+对比真卡与 Mock 时，`--nsys-library-filter` 对整个目录的 A、B 两组生效。Perfetto 对传入的一对轨迹应用相同规则。
+
+| 取值 | 行为 |
+|---|---|
+| `off`（新默认值） | 双方保留库内调用。仍执行 CUDA API 白名单和别名归一化。 |
+| `on` | 仅对每份输入都标记的库过滤内部调用，适合比较库外的调用路径。 |
+| `legacy` | 复现旧版结果，保留原有 CUPTI 单侧过滤和 cuDNN 推断。 |
+
+```bash
+exec-diff from-dir ./eval_bundle --nsys-library-filter off
+exec-diff from-dir ./eval_bundle --nsys-library-filter on
+exec-diff perfetto a_0.sqlite b_0.sqlite --nsys-library-filter on -o filtered.json.gz
+```
+
+`on` 按库名取所有执行的交集。例如，两边均标记 cuBLAS，只有一边标记 cuDNN，此时两边都过滤 cuBLAS 内部调用，保留 cuDNN 调用。程序会提示哪些库的标记不完整。
+
+- SQLite 和导出的 `.nsys-rep` 使用同一进程、同一线程的 cuBLAS、cuDNN、NCCL NVTX 区间。仅当一次 API 调用完整落入单个区间时才过滤。缺少边界时保留该调用。
+- JSONL 识别 `cublas_internal`、`cudnn_internal`、`nccl_internal` 流。两个新模式均不凭 GPU kernel 名或清零字节数推断来源。
+- Python 接口使用 `nsys_library_filter="on"`。建议用 `discover_request_from_dir` 一起读入各轮。单文件接口只能看到当前文件的标记。
+- `on` 需要 `canonical_cuda` 原始轨迹。已保存的请求和准备好的时间线 JSON 缺少区间信息，切换模式时请从原始采集重新生成请求。
+
 ## 请求格式
 
 请求顶层包含 `result`、`spec`，以及可选的 `thread_matcher`、`execution_matcher`。`result.a` 和 `result.b` 各包含 N 个完整 `ExecResult`。

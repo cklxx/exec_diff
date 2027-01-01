@@ -2,7 +2,9 @@
 
 from .adapters import (
     CANONICAL_CUDA_RUNTIME_APIS,
+    DEFAULT_NSYS_LIBRARY_FILTER,
     VALID_NSYS_PARSE_MODES,
+    NsysLibraryFilter,
     NsysParseMode,
     NsysThreadTimelines,
     ParsedCallwatchReport,
@@ -218,6 +220,7 @@ __all__ = [
     "CustomMetric",
     "DEFAULT_EXECUTION_MATCHER_NAME",
     "DEFAULT_METRIC_IDS",
+    "DEFAULT_NSYS_LIBRARY_FILTER",
     "DEFAULT_THREAD_MATCHER_NAME",
     "DotOutcome",
     "DotResult",
@@ -264,6 +267,7 @@ __all__ = [
     "MultiExecution",
     "MultiSetFeature",
     "NsysData",
+    "NsysLibraryFilter",
     "NsysParseMode",
     "NsysRowId",
     "NsysThreadTimelines",
